@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>REAPER Web Mixer V2</title>
+<script src="main.js"></script>
+<style>
+:root{--bg:#111214;--panel:#1b1d20;--panel2:#292d32;--line:#383d44;--text:#eee;--muted:#8d949c;--green:#55d66b;--red:#e34a4a;--yellow:#e0bd32;--blue:#4da3ff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font-family:Arial,Helvetica,sans-serif}
+body{display:flex;flex-direction:column}
+header{height:48px;flex:0 0 48px;background:#0c0d0f;border-bottom:1px solid #30343a;display:flex;align-items:center;gap:12px;padding:0 12px}
+.title{font-weight:700}.status{margin-left:auto;color:var(--muted);font-size:12px}
+button{font-family:inherit}
+#refresh{background:#292d32;color:#ddd;border:1px solid #42474e;border-radius:6px;padding:7px 12px}
+#mixer{flex:1;display:flex;gap:5px;overflow-x:auto;overflow-y:hidden;padding:6px;align-items:stretch}
+.channel{flex:0 0 96px;min-width:96px;background:var(--panel);border:1px solid #30343a;border-radius:5px;display:flex;flex-direction:column;overflow:hidden}
+.channel.master{flex-basis:108px;min-width:108px;border-color:#555b63}
+.name{height:34px;display:flex;align-items:center;justify-content:center;padding:0 4px;font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-bottom:1px solid #333}
+.meter-area{height:30%;min-height:125px;display:flex;justify-content:center;gap:3px;padding:7px}
+.meter{width:9px;background:#080909;border:1px solid #383c41;border-radius:2px;display:flex;align-items:flex-end;overflow:hidden}
+.meter-fill{width:100%;height:0;background:linear-gradient(to top,#55d66b 0 72%,#ffd24a 85%,#ff4d4d 100%)}
+.controls{display:flex;flex-direction:column;align-items:center;padding:4px 7px 6px;flex:1}
+.db{font-size:12px;font-weight:700;height:20px}
+.pan{width:100%;height:24px}.pan input{width:100%}
+.fader-wrap{position:relative;flex:1;width:100%;min-height:90px;display:flex;justify-content:center}
+.fader{position:absolute;left:50%;top:4px;bottom:4px;width:36px;transform:translateX(-50%) rotate(-90deg);transform-origin:center}
+.fader input{width:100%;height:100%;accent-color:#ddd}
+.buttons{display:flex;gap:4px;width:100%}
+.btn{flex:1;height:31px;border:1px solid #42474e;background:#292d32;color:#ddd;border-radius:4px;font-size:11px;font-weight:700}
+.btn.active.mute{background:#d33;color:#fff}.btn.active.solo{background:#d5a800;color:#111}.btn.active.rec{background:#c33;color:#fff}
+.fx-list{width:100%;max-height:120px;overflow-y:auto;padding:3px 4px;border-top:1px solid #333;margin-top:3px}
+.fx{display:flex;align-items:center;gap:3px;height:22px;margin-bottom:2px;background:#292d32;border:1px solid #41464d;border-radius:3px;padding:0 3px}
+.fx.off{opacity:.45}.fx.off .fx-name{text-decoration:line-through}
+.fx-num{font-size:8px;color:#777;min-width:11px;text-align:center}
+.fx-name{font-size:9px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#ddd}
+.fx-btn{width:19px;height:18px;border:0;border-radius:3px;background:#3a3f45;color:#ccc;font-size:9px;padding:0}
+.fx-btn.on{background:#286a38;color:#fff}.fx-btn.open{background:#3a4d64;color:#fff}
+.fx.empty{justify-content:center;color:#666;font-style:italic;font-size:9px}
+.footer{height:18px;text-align:center;font-size:8px;color:#666;padding-top:2px}
+@media (orientation:portrait){.channel{flex-basis:84px;min-width:84px}.meter-area{min-height:110px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="title">REAPER MIXER V2</div>
+  <div id="status" class="status">Conectando…</div>
+  <button id="refresh">↻</button>
+</header>
+<main id="mixer"></main>
+
+<script>
+let tracks=new Map();
+let fxStateRaw="";
+let lastTrackRequest=0;
+
+function dbToVol(db){return db<=-60?0:Math.pow(10,db/20)}
+function volToDb(v){return !isFinite(v)||v<=0?-60:Math.max(-60,Math.min(12,20*Math.log10(v)))}
+function fmtDb(db){return db<=-59.9?"-∞":(db>=0?"+":"")+db.toFixed(1)+" dB"}
+function sliderToDb(v){return -60+(v/1000)*72}
+function volToSlider(v){return Math.round(((volToDb(v)+60)/72)*1000)}
+function esc(s){return String(s??"").replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
+
+function bit(flags,n){return (flags&n)!==0}
+
+function makeChannel(t){
+  const el=document.createElement("section");
+  el.className="channel"+(t.index===0?" master":"");
+  el.dataset.index=t.index;
+  el.innerHTML=`
+    <div class="name" title="${esc(t.name)}">${esc(t.name)}</div>
+    <div class="meter-area"><div class="meter"><div class="meter-fill meterL"></div></div><div class="meter"><div class="meter-fill meterR"></div></div></div>
+    <div class="controls">
+      <div class="db">-∞</div>
+      <div class="pan"><input class="panCtl" type="range" min="-1" max="1" step=".001" value="0"></div>
+      <div class="fader-wrap"><div class="fader"><input class="faderCtl" type="range" min="0" max="1000" step="1"></div></div>
+      <div class="buttons">
+        <button class="btn mute">M</button><button class="btn solo">S</button>
+        ${t.index===0?"":"<button class='btn rec'>R</button>"}
+      </div>
+    </div>
+    <div class="fx-list"><div class="fx empty">carregando FX…</div></div>
+    <div class="footer">${t.index===0?"MASTER":"TRACK"}</div>`;
+
+  const f=el.querySelector(".faderCtl"),p=el.querySelector(".panCtl");
+  f.value=volToSlider(t.volume);p.value=t.pan;
+  f.addEventListener("input",()=>{const db=sliderToDb(+f.value);wwr_req("SET/TRACK/"+t.index+"/VOL/"+dbToVol(db));el.querySelector(".db").textContent=fmtDb(db)});
+  p.addEventListener("input",()=>wwr_req("SET/TRACK/"+t.index+"/PAN/"+p.value));
+  el.querySelector(".mute").addEventListener("click",()=>wwr_req("SET/TRACK/"+t.index+"/MUTE/-1"));
+  el.querySelector(".solo").addEventListener("click",()=>wwr_req("SET/TRACK/"+t.index+"/SOLO/-1"));
+  const r=el.querySelector(".rec");if(r)r.addEventListener("click",()=>wwr_req("SET/TRACK/"+t.index+"/RECARM/-1"));
+  return el
+}
+
+function updateVisual(el,t){
+  el.querySelector(".faderCtl").value=volToSlider(t.volume);
+  el.querySelector(".panCtl").value=t.pan;
+  el.querySelector(".db").textContent=fmtDb(volToDb(t.volume));
+  el.querySelector(".mute").classList.toggle("active",bit(t.flags,8));
+  el.querySelector(".solo").classList.toggle("active",bit(t.flags,16));
+  const r=el.querySelector(".rec");if(r)r.classList.toggle("active",bit(t.flags,64));
+  const db=t.meter/10,pct=Math.max(0,Math.min(100,(db+60)/60*100));
+  el.querySelector(".meterL").style.height=pct+"%";el.querySelector(".meterR").style.height=pct+"%";
+}
+
+function renderTrack(t){
+  const mixer=document.getElementById("mixer");
+  let el=mixer.querySelector('[data-index="'+t.index+'"]');
+  if(!el){el=makeChannel(t);mixer.appendChild(el)}
+  else{el.querySelector(".name").textContent=t.name;updateVisual(el,t)}
+}
+
+function parseTracks(results){
+  const seen=new Set();
+  for(const line of results.split("\n")){
+    const tok=line.split("\t");if(tok[0]!=="TRACK"||tok.length<7)continue;
+    const index=parseInt(tok[1],10);if(isNaN(index))continue;
+    const t={index,name:tok[2]||(index===0?"MASTER":"Track "+index),flags:parseInt(tok[3],10)||0,volume:parseFloat(tok[4])||0,pan:parseFloat(tok[5])||0,meter:parseInt(tok[6],10)||-600};
+    tracks.set(index,t);seen.add(index);renderTrack(t);
+  }
+  document.querySelectorAll(".channel").forEach(el=>{if(!seen.has(+el.dataset.index))el.remove()});
+}
+
+function renderFX(data){
+  if(!data||!Array.isArray(data.tracks))return;
+  data.tracks.forEach(t=>{
+    const el=document.querySelector('[data-index="'+t.index+'"]');if(!el)return;
+    const box=el.querySelector(".fx-list");box.innerHTML="";
+    if(!t.fx||!t.fx.length){box.innerHTML='<div class="fx empty">sem FX</div>';return}
+    t.fx.forEach(fx=>{
+      const row=document.createElement("div");row.className="fx"+(fx.enabled?"":" off");
+      const num=document.createElement("span");num.className="fx-num";num.textContent=fx.index+1;
+      const name=document.createElement("span");name.className="fx-name";name.textContent=fx.name;name.title=fx.name;
+      const bypass=document.createElement("button");bypass.className="fx-btn on";bypass.textContent="●";bypass.title=fx.enabled?"Bypass FX":"Ativar FX";
+      const open=document.createElement("button");open.className="fx-btn open";open.textContent="↗";open.title="Abrir FX";
+      bypass.classList.toggle("on",fx.enabled);
+      bypass.addEventListener("click",()=>sendFXAction("bypass",t.index,fx.index,fx.enabled?0:1));
+      open.addEventListener("click",()=>sendFXAction("open",t.index,fx.index,1));
+      row.append(num,name,bypass,open);box.appendChild(row);
+    });
+  });
+}
+
+function sendFXAction(action,track,fx,value){
+  // Project ExtState is the bridge between Web Remote and the Lua script.
+  const valueStr=encodeURIComponent(action+"|"+track+"|"+fx+"|"+value);
+  wwr_req("SET/PROJEXTSTATE/REAPER_WEB_MIXER/fx_action/"+valueStr);
+  setTimeout(requestFXState,120);
+}
+
+function requestFXState(){
+  wwr_req("GET/PROJEXTSTATE/REAPER_WEB_MIXER/fx_data");
+}
+
+function parseFXReply(results){
+  for(const line of results.split("\n")){
+    const tok=line.split("\t");
+    if(tok[0]!=="PROJEXTSTATE"||tok[1]!=="REAPER_WEB_MIXER"||tok[2]!=="fx_data")continue;
+    let raw=tok.slice(3).join("\t");
+    raw=raw.replace(/\\n/g,"\n").replace(/\\t/g,"\t").replace(/\\\\/g,"\\");
+    if(raw===fxStateRaw)return;
+    fxStateRaw=raw;
+    try{renderFX(JSON.parse(raw));document.getElementById("status").textContent=tracks.size+" canais • FX bridge ativo"}
+    catch(e){console.error(e)}
+  }
+}
+
+function wwr_onreply(results){
+  if(!results)return;
+  if(results.startsWith("TRACK\t")||results.includes("\nTRACK\t"))parseTracks(results);
+  if(results.startsWith("PROJEXTSTATE\t")||results.includes("\nPROJEXTSTATE\t"))parseFXReply(results);
+}
+
+function requestTracks(){wwr_req("TRACK")}
+wwr_start();
+wwr_req_recur("TRACK",150);
+setInterval(requestFXState,500);
+document.getElementById("refresh").addEventListener("click",()=>{requestTracks();requestFXState()});
+window.addEventListener("load",()=>{requestTracks();requestFXState()});
+</script>
+</body>
+</html>
